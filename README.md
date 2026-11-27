@@ -27,6 +27,7 @@ Setup guides for Claude, ChatGPT, Gemini, Manus and others: [whatsync.app/ai-age
 - `skills/whatsync/SKILL.md`: a skill that teaches an agent how to use WhatSync safely
 - `.mcp.json`: the MCP server config for apps that read it
 - `registry/`: the entries published to the [official MCP registry](https://registry.modelcontextprotocol.io) as `app.whatsync/whatsapp` and `app.whatsync/whatsapp-business`
+- `examples/`: n8n workflows and Make scenarios you can import, such as answering booking messages with AI. See [examples/README.md](examples/README.md)
 
 # WhatSync CLI
 
