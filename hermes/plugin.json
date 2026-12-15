@@ -1,0 +1,30 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "whatsync",
+  "version": "1.0.0",
+  "description": "Find WhatsApp messages and files, catch up on groups, and draft replies in Hermes. Send after you confirm. Works with personal WhatsApp and the WhatsApp Business API.",
+  "author": {
+    "name": "WhatSync",
+    "url": "https://whatsync.app"
+  },
+  "homepage": "https://whatsync.app/ai-agents/hermes-agent?utm_source=hermes&utm_medium=marketplace&utm_campaign=plugin_catalog",
+  "repository": "https://github.com/whatsync/whatsync",
+  "license": "MIT",
+  "keywords": [
+    "whatsapp",
+    "messaging",
+    "search",
+    "inbox",
+    "whatsapp-business",
+    "mcp"
+  ],
+  "extensions": {
+    "com.nousresearch.hermes": {
+      "servers": {
+        "whatsync": {
+          "trust": "untrusted"
+        }
+      }
+    }
+  }
+}
