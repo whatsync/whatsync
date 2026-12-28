@@ -23,7 +23,9 @@ Get started
 
 Everyday commands
   whatsync chats [name or number]    List recent chats
-  whatsync read <name, number or id> Read the latest messages in a chat
+  whatsync read <name, number or id> Read a chat by exact name, number or chat id
+  whatsync read --conversation-id <id>
+                                     Pick one chat when a name or number matches several
   whatsync search <words>            Search all your messages
   whatsync unanswered                Chats waiting for your reply
   whatsync send <number or id> <message>
@@ -45,7 +47,7 @@ More: https://www.npmjs.com/package/whatsync
 `;
 
 /** Shortcut commands mapped onto tools, so the everyday ones read naturally. */
-const SHORTCUTS: Record<string, { tool: string; usage: string; positional?: (args: string[], tool: Tool) => Promise<Record<string, unknown>> | Record<string, unknown> }> = {
+const SHORTCUTS: Record<string, { tool: string; usage: string; positional?: (args: string[], flags: ParsedArgs["flags"]) => Promise<Record<string, unknown>> | Record<string, unknown> }> = {
     chats: { tool: "list_conversations", usage: "whatsync chats [name or number] [--limit 20]", positional: a => (a.length ? { query: a.join(" ") } : {}) },
     search: {
         tool: "search_messages", usage: "whatsync search <words> [--conversation-id <id>] [--limit 20]",
@@ -57,7 +59,11 @@ const SHORTCUTS: Record<string, { tool: string; usage: string; positional?: (arg
     unanswered: { tool: "list_unanswered_conversations", usage: "whatsync unanswered [--limit 20]" },
     groups: { tool: "list_groups", usage: "whatsync groups" },
     contacts: { tool: "list_contacts", usage: "whatsync contacts [name or number]", positional: a => (a.length ? { query: a.join(" ") } : {}) },
-    read: { tool: "get_conversation", usage: "whatsync read <name, number or chat id> [--limit 20]", positional: a => resolveConversation(a.join(" ")) },
+    read: {
+        tool: "get_conversation",
+        usage: "whatsync read <name, number or chat id> [--limit 20]\nwhatsync read --conversation-id <id> [--limit 20]",
+        positional: (a, flags) => resolveConversation(a.join(" "), flags.get("conversationid")),
+    },
     send: {
         tool: "send_message", usage: "whatsync send <number or chat id> <message>   (use - as the message to read it from stdin)",
         positional: a => {
@@ -76,21 +82,44 @@ function readStdin() {
 }
 
 /** Lets people say "whatsync read Ravi" instead of copying a conversation id. */
-async function resolveConversation(query: string): Promise<Record<string, unknown>> {
-    if (!query) throw new CliError("Which chat? Example: whatsync read Ravi");
+async function resolveConversation(query: string, ids?: string[]): Promise<Record<string, unknown>> {
+    query = query.trim();
+    // A Business chat ID can be the same digits as a personal chat's phone number.
+    // Only the explicit flag distinguishes that choice from a phone lookup.
+    if (ids) {
+        if (query || ids.length !== 1 || !/^(?:\d+|[^@\s]+@[^@\s]+)$/.test(ids[0])) {
+            throw new CliError("Use --conversation-id with a single chat id and no name or phone number.", "usage_error");
+        }
+        return { conversationId: ids[0] };
+    }
+    if (!query) throw new CliError(`Which chat? Example: ${cmd("read Ravi")}`, "usage_error");
     if (/@/.test(query)) return { conversationId: query };
     const digits = query.replace(/[\s()+-]/g, "");
-    const result = await callTool("list_conversations", { query: /^\d{7,}$/.test(digits) ? digits : query, limit: 10 });
+    const phone = /^\d{7,}$/.test(digits);
+    const result = await callTool("list_conversations", { query: phone ? digits : query, limit: 10 });
     if (result.isError) failTool(result);
-    const rows = ((resultData(result) as { conversations?: { conversation_id: string; contact_name?: string | null; last_message_at?: string }[] }).conversations ?? []);
-    const exact = rows.find(r => r.conversation_id === query || r.conversation_id === digits || r.conversation_id.split("@")[0] === digits || r.contact_name?.toLowerCase() === query.toLowerCase());
-    if (exact) return { conversationId: exact.conversation_id };
-    if (rows.length === 1) return { conversationId: rows[0].conversation_id };
+    const data = resultData(result) as { conversations?: { conversation_id: string; contact_name?: string | null; last_message_at?: string }[]; has_more?: boolean; next_cursor?: string | null };
+    const rows = data.conversations ?? [];
+    // Only a complete page can establish that a match is unique.
+    const complete = data.has_more === false && !data.next_cursor;
     if (!rows.length) {
-        if (/^\d{7,}$/.test(digits)) return { conversationId: digits };
-        throw new CliError(`No chat matches "${query}". Try: whatsync chats`);
+        if (phone && complete) return { conversationId: digits };
+        throw new CliError(`No chat matches "${query}".`, { code: "chat_not_found", recovery: { action: "list_chats", command: cmd("chats") } });
     }
-    throw new CliError(`More than one chat matches "${query}". Pick one by its id:\n${rows.map(r => `  ${r.contact_name || r.conversation_id}  ${dim(when(r.last_message_at))}  ${r.conversation_id}`).join("\n")}`);
+    const exact = rows.filter(r => phone
+        ? r.conversation_id === digits || r.conversation_id === `${digits}@s.whatsapp.net`
+        : r.conversation_id === query || r.contact_name?.trim().toLowerCase() === query.toLowerCase());
+    if (complete && exact.length === 1) return { conversationId: exact[0].conversation_id };
+
+    const matches = complete && exact.length ? exact : rows;
+    const reason = !complete ? `The results for "${query}" may be incomplete.`
+        : exact.length ? `More than one chat matches "${query}".` : `No chat matches "${query}" exactly.`;
+    const pick = cmd("read --conversation-id <id>");
+    throw new CliError(`${reason} Choose a chat with ${pick}.\n${matches.map(r => `  ${r.contact_name || r.conversation_id}  ${when(r.last_message_at)}  ${r.conversation_id}`).join("\n")}`, {
+        code: "ambiguous_chat",
+        recovery: { action: "pick_chat", note: `Run ${pick} using one of the chat ids in details.matches.` },
+        details: { matches: matches.map(r => ({ conversation_id: r.conversation_id, contact_name: r.contact_name ?? null, last_message_at: r.last_message_at ?? null })) },
+    });
 }
 
 /** A tool that ran but said no. The tool's own answer stays available under details.result. */
@@ -106,6 +135,9 @@ function failTool(result: ToolResult): never {
 
 async function runTool(tool: Tool, args: ParsedArgs, base: Record<string, unknown> = {}) {
     const input = { ...base, ...buildToolInput(tool, args.flags, GLOBAL_FLAGS) };
+    if (tool.name === "get_conversation" && base.conversationId && input.conversationId !== base.conversationId) {
+        throw new CliError("The chat you chose and the conversation id in the options disagree. Choose one chat.", "usage_error");
+    }
     if (tool.inputSchema.properties?.idempotencyKey && !input.idempotencyKey) input.idempotencyKey = newIdempotencyKey();
     if (tool.name === "send_message" && input.conversationId?.toString().endsWith("@g.us")) {
         // Groups have their own send tool on QR accounts.
@@ -243,7 +275,7 @@ async function main(argv: string[]) {
         return console.log(toolUsage(tool));
     }
     if (!shortcut && args.positionals.length) throw new CliError(`${command} takes options, not words.`, { code: "usage_error", recovery: { action: "show_help", command: cmd(`help ${command}`) } });
-    const base = shortcut?.positional ? await shortcut.positional(args.positionals, tool) : {};
+    const base = shortcut?.positional ? await shortcut.positional(args.positionals, args.flags) : {};
     return runTool(tool, args, base);
 }
 

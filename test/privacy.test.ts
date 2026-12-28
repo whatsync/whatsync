@@ -279,6 +279,109 @@ describe("logout", () => {
     });
 });
 
+describe("read picks a chat only when exactly one fits", () => {
+    const signedIn = () => fixture({ access: "at_privacy_chats", refresh: "rt_privacy_chats" });
+
+    test("two chats with the same name are refused, and neither is read", async () => {
+        const before = toolCalls.length;
+        const result = await cli(["read", "Alex", "--json"], signedIn());
+        expect(result.code).toBe(1);
+        const { error } = result.json();
+        expect(error.code).toBe("ambiguous_chat");
+        expect(error.details.matches.map((m: { conversation_id: string }) => m.conversation_id)).toEqual(["15555550101@s.whatsapp.net", "15555550102@s.whatsapp.net"]);
+        expect(toolCalls.slice(before).map(c => c.name)).toEqual(["list_conversations"]);
+    });
+
+    test("one exact name among looser matches is read", async () => {
+        const result = await cli(["read", "Ravi", "--json"], signedIn());
+        expect(result.code).toBe(0);
+        expect(toolCalls.at(-1)).toEqual({ name: "get_conversation", input: { conversationId: "15555550103@s.whatsapp.net" } });
+    });
+
+    test("an exact name is not trusted when more matches exist than came back", async () => {
+        const before = toolCalls.length;
+        const result = await cli(["read", "Sam", "--json"], signedIn());
+        expect(result.json().error.code).toBe("ambiguous_chat");
+        expect(toolCalls.slice(before).map(c => c.name)).toEqual(["list_conversations"]);
+    });
+
+    for (const query of ["Jo", "5550110", "Lee", "15555550109"]) {
+        test(`no messages are requested for an inexact or incomplete match (${query})`, async () => {
+            const before = toolCalls.length;
+            const result = await cli(["read", query, "--json"], signedIn());
+            expect(result.code).toBe(1);
+            expect(result.json().error).toMatchObject({ code: "ambiguous_chat", recovery: { action: "pick_chat" } });
+            expect(result.json().error.details.matches).toHaveLength(1);
+            expect(toolCalls.slice(before).map(c => c.name)).toEqual(["list_conversations"]);
+        });
+    }
+
+    test("a formatted phone number still opens its exact match", async () => {
+        const result = await cli(["read", "+1 (555) 555-0110", "--json"], signedIn());
+        expect(result.code).toBe(0);
+        expect(toolCalls.at(-1)).toEqual({ name: "get_conversation", input: { conversationId: "15555550110@s.whatsapp.net" } });
+    });
+
+    test("a shared phone number asks, then either exact chat ID opens only the chosen chat", async () => {
+        const dir = signedIn();
+        const before = toolCalls.length;
+        for (const query of ["15555550111", "+1 (555) 555-0111"]) {
+            const result = await cli(["read", query, "--json"], dir);
+            expect(result.code).toBe(1);
+            expect(result.json().error.code).toBe("ambiguous_chat");
+            expect(result.json().error.message).toContain("read --conversation-id");
+            expect(result.json().error.recovery.note).toContain("read --conversation-id");
+        }
+        expect(toolCalls.slice(before).map(c => c.name)).toEqual(["list_conversations", "list_conversations"]);
+        for (const id of ["15555550111", "15555550111@s.whatsapp.net"]) {
+            const start = toolCalls.length;
+            const result = await cli(["read", "--conversation-id", id, "--limit", "3", "--json"], dir);
+            expect(result.code).toBe(0);
+            expect(toolCalls.slice(start)).toEqual([{ name: "get_conversation", input: { conversationId: id, limit: 3 } }]);
+        }
+    });
+
+    test("an explicit ID works even when a number lookup is incomplete or hides the number", async () => {
+        const dir = signedIn();
+        for (const [phone, id] of [["15555550112", "15555550112"], ["15555550113", "778899@lid"]]) {
+            const before = toolCalls.length;
+            const first = await cli(["read", phone, "--json"], dir);
+            expect(first.json().error.code).toBe("ambiguous_chat");
+            expect(first.json().error.details.matches[0].conversation_id).toBe(id);
+            const chosen = await cli(["read", "--conversation-id", id, "--json"], dir);
+            expect(chosen.code).toBe(0);
+            expect(toolCalls.slice(before).map(c => c.name)).toEqual(["list_conversations", "get_conversation"]);
+            expect(toolCalls.at(-1)?.input).toEqual({ conversationId: id });
+        }
+    });
+
+    test("an explicit selection needs exactly one chat ID", async () => {
+        const before = toolCalls.length;
+        for (const options of [[], ["--conversation-id"], ["--conversation-id", "Ravi"], ["--conversation-id", "15555550111", "--conversation-id", "15555550112"]]) {
+            const result = await cli(["read", "--json", ...options], signedIn());
+            expect(result.code).toBe(1);
+            expect(result.json().error.code).toBe("usage_error");
+        }
+        expect(toolCalls.length).toBe(before);
+    });
+
+    test("an extra option cannot silently replace the chosen chat", async () => {
+        for (const options of [["--conversation-id", "15555550102@s.whatsapp.net"], ["--input", '{"conversationId":"15555550102@s.whatsapp.net"}']]) {
+            const before = toolCalls.length;
+            const result = await cli(["read", "Ravi", ...options, "--json"], signedIn());
+            expect(result.code).toBe(1);
+            expect(result.json().error.code).toBe("usage_error");
+            expect(toolCalls.slice(before).some(c => c.name === "get_conversation")).toBe(false);
+        }
+    });
+
+    test("a chat id is used as given", async () => {
+        const result = await cli(["read", "15555550102@s.whatsapp.net", "--json"], signedIn());
+        expect(result.code).toBe(0);
+        expect(toolCalls.at(-1)).toEqual({ name: "get_conversation", input: { conversationId: "15555550102@s.whatsapp.net" } });
+    });
+});
+
 describe("where credentials may go", () => {
     test("an API key is never sent to a server other than whatsync.app", async () => {
         const result = await cli(["chats", "--json"], fixture(), { WHATSYNC_URL: "https://whatsync.example.invalid", WHATSYNC_API_KEY: "wsk_privacy_env_key_111" });
