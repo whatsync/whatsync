@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { version as VERSION } from "../package.json";
 import { baseUrl, hasSession, login, logout } from "./auth";
 import { callTool, clearToolCache, findTool, listTools, type Tool, type ToolResult } from "./api";
 import { buildToolInput, kebab, newIdempotencyKey, normalize, parseArgs, toolUsage, type ParsedArgs } from "./args";
@@ -6,7 +7,6 @@ import { CliError, cmd, likelyHeadless, loginRecovery } from "./errors";
 import { bold, dim, printResult, resultData, when } from "./format";
 import { reportError, unexpected } from "./output";
 
-const VERSION = "0.2.0";
 process.env.WHATSYNC_CLI_VERSION = VERSION;
 
 const GLOBAL_FLAGS = new Set(["json", "help", "version", "nobrowser", "browser", "yes"]);

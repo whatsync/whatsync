@@ -1,6 +1,6 @@
 {
   "name": "whatsync",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Use your WhatsApp from the terminal: read chats, search messages and send, from you or your AI agent.",
   "license": "MIT",
   "homepage": "https://www.npmjs.com/package/whatsync",
