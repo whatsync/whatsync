@@ -139,7 +139,8 @@ Containers forget everything when they restart. To stay signed in, keep the sign
 ## Good to know
 
 - Your sign-in is saved in `~/.config/whatsync/credentials.json`, readable only by you. It renews itself.
-- The tool list cache uses a fingerprint of your API key. The next tool lookup discards any old cache that stored the last six characters of a key, even if the lookup fails.
+- `whatsync logout` removes the saved sign-in for the current server, then waits up to three seconds for WhatSync to confirm. If it can't confirm, the command exits with code 1 and `logout_incomplete`. Remove WhatSync CLI under **AI apps** on your dashboard. A separate `WHATSYNC_API_KEY` can still give access. Unset it to stop using it here, or revoke it on the dashboard to disable the key.
+- The tool list cache uses a fingerprint of your API key. The next tool lookup discards any old cache that stored the last six characters of a key, even if the lookup fails. If logout can't clear the cache, it reports a separate `cache_warning` alongside the sign-out result.
 - `WHATSYNC_API_KEY` is sent only to whatsync.app for live keys. Local test servers accept dummy keys only. The CLI never follows a redirect, so your sign-in or key can't be passed on to another address.
 - The CLI does exactly what WhatSync lets Claude and ChatGPT do: the same permissions, send limits and excluded numbers apply.
 - Sends are real WhatsApp messages. Double-check the number before you press enter.

@@ -137,12 +137,13 @@ export async function send(path: string, init: RequestInit, maybeSent = false): 
     return response;
 }
 
-async function postForm(path: string, body: Record<string, string>) {
+async function postForm(path: string, body: Record<string, string>, signal?: AbortSignal) {
     for (const name of ["token", "refresh_token", "code", "code_verifier", "device_code"]) rememberSecret(body[name]);
     const response = await send(path, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": userAgent() },
         body: new URLSearchParams(body),
+        signal,
     });
     const data = await response.json().catch(() => ({})) as Record<string, unknown>;
     return { ok: response.ok, status: response.status, data };
@@ -190,7 +191,13 @@ export async function credential(forceRefresh = false): Promise<string> {
         });
     }
     const session = toSession(refreshed.data);
-    saveProfile(p => ({ ...p, session }));
+    saveProfile(p => {
+        // A logout or a new sign-in while refresh was in flight takes precedence.
+        if (p.session?.refreshToken !== profile.session?.refreshToken) {
+            throw new CliError("The saved sign-in changed. Run the command again.", "session_expired");
+        }
+        return { ...p, session };
+    });
     return session.accessToken;
 }
 
@@ -359,13 +366,58 @@ export async function login(options: { noBrowser?: boolean; log: (line: string) 
     }
 }
 
-export async function logout() {
-    const profile = readProfile();
-    if (profile.session) {
-        // Revoking the refresh token ends the whole grant on the server.
-        await postForm("/oauth/revoke", { token: profile.session.refreshToken, client_id: profile.clientId || "" }).catch(() => undefined);
+export type LogoutResult = {
+    /** A saved sign-in for this server was found and deleted from this computer. */
+    signedOut: boolean;
+    /** true: WhatSync acknowledged revocation. false: not confirmed. null: nothing to end. */
+    serverRevoked: boolean | null;
+    /** Why the server did not confirm, when it did not. */
+    revokeError?: { httpStatus?: number; reason?: string; message: string };
+    /** WHATSYNC_API_KEY is set, so this computer can still use WhatSync after logout. */
+    apiKeyStillSet: boolean;
+    /** Clearing the tool list is independent of removing or revoking the sign-in. */
+    cacheWarning?: string;
+};
+
+const REVOKE_TIMEOUT_MS = 3000;
+
+/** Forget this session before waiting for WhatSync, then report the two results separately. */
+export async function logout(): Promise<LogoutResult> {
+    const store = readStore();
+    const url = baseUrl();
+    const profile = store.profiles[url];
+    const session = profile?.session;
+    if (session) {
+        rememberSecret(session.accessToken);
+        rememberSecret(session.refreshToken);
+        store.profiles[url] = { clientId: profile.clientId };
+        try {
+            writeStore(store);
+        } catch {
+            throw new CliError("Could not save the change to credentials.json. No sign-out request was sent to WhatSync. Check the file permissions and try again.", "file_error");
+        }
     }
-    saveProfile(p => ({ clientId: p.clientId }));
-    rmSync(join(configDir(), "tools-cache.json"), { force: true });
-    return Boolean(profile.session);
+
+    let cacheWarning: string | undefined;
+    try {
+        rmSync(join(configDir(), "tools-cache.json"), { force: true });
+    } catch {
+        cacheWarning = "Could not clear tools-cache.json. Check the folder permissions. Older caches may contain part of an API key.";
+    }
+    const local = { signedOut: Boolean(session), apiKeyStillSet: Boolean(process.env.WHATSYNC_API_KEY), cacheWarning };
+    if (!session) return { ...local, serverRevoked: null };
+
+    const deadline = AbortSignal.timeout(REVOKE_TIMEOUT_MS);
+    try {
+        const answer = await postForm("/oauth/revoke", { token: session.refreshToken, token_type_hint: "refresh_token", client_id: profile.clientId || "" }, deadline);
+        // RFC 7009 section 2.2 specifies HTTP 200. A 202 only means the request was accepted.
+        if (answer.status === 200) return { ...local, serverRevoked: true };
+        const reason = typeof answer.data?.error === "string" ? answer.data.error : undefined;
+        return { ...local, serverRevoked: false, revokeError: { httpStatus: answer.status, reason, message: `HTTP ${answer.status}` } };
+    } catch (error) {
+        const revokeError = deadline.aborted ? { reason: "timeout", message: "request timed out" }
+            : error instanceof CliError ? { httpStatus: error.info.httpStatus, reason: error.info.reason ?? error.code, message: error.message }
+            : { message: error instanceof Error ? error.message : String(error) };
+        return { ...local, serverRevoked: false, revokeError };
+    }
 }

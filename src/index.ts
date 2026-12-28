@@ -19,6 +19,7 @@ Use your WhatsApp from the terminal, or let Claude Code, Codex or any AI agent u
 Get started
   whatsync login                     Sign in with your browser
   whatsync status                    Show the connected WhatsApp account
+  whatsync logout                    Forget this sign-in and request sign-out on WhatSync
 
 Everyday commands
   whatsync chats [name or number]    List recent chats
@@ -143,6 +144,30 @@ async function status(json: boolean) {
     if (data.history?.message_count) console.log(`Messages: ${data.history.message_count.toLocaleString("en-US")} since ${when(data.history.first_message_at)}`);
 }
 
+async function signOut(json: boolean) {
+    const result = await logout();
+    const host = new URL(baseUrl()).host;
+    const keyNote = "WHATSYNC_API_KEY is still set, so this computer can still use your WhatsApp with that key. Unset it, and delete the key on the dashboard if it may have been copied.";
+    const notes = [result.apiKeyStillSet && keyNote, result.cacheWarning].filter(Boolean).join("\n");
+    const details = { signed_out_locally: result.signedOut, server_revoked: result.serverRevoked, api_key_still_set: result.apiKeyStillSet, cache_warning: result.cacheWarning };
+    if (result.serverRevoked === false) {
+        throw new CliError(`Signed out on this computer, but ${host} did not confirm that it ended the sign-in (${result.revokeError?.message ?? "no answer"}). A copy of it could still work until it expires.${notes ? `\n${notes}` : ""}`, {
+            code: "logout_incomplete",
+            httpStatus: result.revokeError?.httpStatus,
+            reason: result.revokeError?.reason,
+            recovery: { action: "revoke_access", url: `${baseUrl()}/dashboard/apps`, requires_person: true, note: "Open AI apps on the WhatSync dashboard and remove the WhatSync CLI to end it for sure." },
+            details,
+        });
+    }
+    if (json || !process.stdout.isTTY) {
+        process.stdout.write(`${JSON.stringify({ ok: true, ...details }, null, 2)}\n`);
+    }
+    if (json) return;
+    if (result.signedOut) log("Signed out of this saved session. WhatSync confirmed the request.");
+    else log(`No saved sign-in for ${host} on this computer.`);
+    if (notes) log(notes);
+}
+
 async function printTools(filter: string | undefined, json: boolean) {
     const tools = (await listTools(true)).filter(t => !filter || t.name.includes(filter.replace(/-/g, "_")) || t.description.toLowerCase().includes(filter.toLowerCase()));
     if (json || !process.stdout.isTTY) {
@@ -166,6 +191,10 @@ async function main(argv: string[]) {
 
     if (pre.flags.has("version") && !command) return console.log(VERSION);
     if (!command || command === "help" && !pre.positionals.length) return process.stdout.write(HELP);
+    if ((command === "logout" && pre.flags.has("help")) || (command === "help" && pre.positionals[0] === "logout")) {
+        return console.log("whatsync logout [--json]\n\nRemoves this saved sign-in and asks WhatSync to end it. A separate WHATSYNC_API_KEY is unaffected.");
+    }
+
     switch (command) {
         case "login": {
             if (pre.flags.has("help")) return console.log("whatsync login [--no-browser | --browser]\n\nSigns in through your browser. On a server, in a container or over SSH it shows a code\ninstead, which you approve at whatsync.app/device from any phone or computer.\n--no-browser forces the code; --browser forces the browser.");
@@ -175,8 +204,7 @@ async function main(argv: string[]) {
             return status(false).catch(() => undefined);
         }
         case "logout":
-            log(await logout() ? "Signed out. This computer can no longer use your WhatsApp." : "You were not signed in.");
-            return;
+            return signOut(json);
         case "status":
         case "whoami":
             return status(json);

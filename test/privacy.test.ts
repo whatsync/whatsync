@@ -1,6 +1,6 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apiKey } from "../src/auth";
@@ -38,6 +38,7 @@ const CHATS: Record<string, { conversations: ReturnType<typeof row>[]; has_more?
 };
 
 const revoked: string[] = [];
+let duringRefresh: (() => Promise<void>) | undefined;
 const toolCalls: { name: string; input: Record<string, unknown> }[] = [];
 const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -57,6 +58,7 @@ const server = Bun.serve({
         }
         if (url.pathname === "/oauth/token") {
             const refresh = String((await request.formData()).get("refresh_token"));
+            if (refresh === "rt_privacy_race") await duringRefresh?.();
             if (refresh.includes("redirect")) return Response.redirect(`${elsewhere.url}steal`, 307);
             return Response.json({ access_token: "at_fresh_xxxxxxxx", refresh_token: "rt_fresh_xxxxxxxx", expires_in: 3600 });
         }
@@ -107,6 +109,175 @@ async function cli(args: string[], dir: string, extra: Record<string, string> = 
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     return { stdout, stderr, code, json: () => JSON.parse(stdout) as Record<string, any> };
 }
+
+describe("logout", () => {
+    test("asking for logout help leaves the sign-in and cache alone", async () => {
+        const dir = fixture({ access: "at_privacy_help", refresh: "rt_privacy_help" });
+        const cache = join(dir, "whatsync", "tools-cache.json");
+        const before = readFileSync(credentialsFile(dir), "utf8");
+        writeFileSync(cache, "{}");
+        const count = revoked.length;
+        for (const args of [["logout", "--help"], ["logout", "-h"], ["help", "logout"]]) {
+            const result = await cli(args, dir);
+            expect(result.code).toBe(0);
+            expect(result.stdout).toContain("whatsync logout");
+            expect(revoked.length).toBe(count);
+            expect(readFileSync(credentialsFile(dir), "utf8")).toBe(before);
+            expect(readFileSync(cache, "utf8")).toBe("{}");
+        }
+    });
+
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+        test("a read-only credentials file produces a clear logout failure", async () => {
+            const dir = fixture({ access: "at_privacy_locked", refresh: "rt_privacy_locked" });
+            const file = credentialsFile(dir);
+            const before = readFileSync(file, "utf8");
+            const count = revoked.length;
+            chmodSync(file, 0o400);
+            const result = await cli(["logout", "--json"], dir);
+            expect(result.code).toBe(1);
+            expect(result.json().error.code).toBe("file_error");
+            expect(result.stdout).not.toContain("rt_privacy_locked");
+            expect(revoked.length).toBe(count);
+            expect(readFileSync(file, "utf8")).toBe(before);
+        });
+    }
+
+    test("a confirmed revoke reports what happened to the saved sign-in", async () => {
+        const dir = fixture({ access: "at_privacy_ok_1", refresh: "rt_privacy_ok_1" });
+        const result = await cli(["logout"], dir);
+        expect(result.code).toBe(0);
+        expect(revoked).toContain("rt_privacy_ok_1");
+        expect(result.json()).toEqual({ ok: true, signed_out_locally: true, server_revoked: true, api_key_still_set: false });
+        expect(result.stderr).toContain("WhatSync confirmed");
+        expect(readFileSync(credentialsFile(dir), "utf8")).not.toContain("rt_privacy_ok_1");
+    });
+
+    test("a pending request is not confirmation, and a separate API key still works", async () => {
+        const dir = fixture({ access: "at_privacy_pending", refresh: "rt_privacy_pending" });
+        const env = { WHATSYNC_API_KEY: "wsk_privacy_env_key_pending" };
+        const result = await cli(["logout", "--json"], dir, env);
+        expect(result.code).toBe(1);
+        expect(result.json().error).toMatchObject({
+            code: "logout_incomplete", http_status: 202,
+            details: { signed_out_locally: true, server_revoked: false, api_key_still_set: true },
+        });
+        expect(result.json().error.message).toContain("WHATSYNC_API_KEY is still set");
+        expect((await cli(["chats", "--json"], dir)).json().error.code).toBe("not_signed_in");
+        expect((await cli(["chats", "--json"], dir, env)).code).toBe(0);
+    });
+
+    test("logout times out when the server stalls and leaves no saved session", async () => {
+        const dir = fixture({ access: "at_privacy_slow", refresh: "rt_privacy_slow" });
+        const result = await cli(["logout", "--json"], dir);
+        expect(result.code).toBe(1);
+        expect(result.json().error).toMatchObject({ code: "logout_incomplete", reason: "timeout", details: { signed_out_locally: true, server_revoked: false } });
+        expect(readFileSync(credentialsFile(dir), "utf8")).not.toContain("rt_privacy_slow");
+    }, 8000);
+
+    test("logout does not overwrite unreadable sign-ins or report success", async () => {
+        const dir = fixture();
+        const broken = '{"profiles":';
+        writeFileSync(credentialsFile(dir), broken);
+        const result = await cli(["logout", "--json"], dir);
+        expect(result.code).toBe(1);
+        expect(result.json().error.code).toBe("file_error");
+        expect(readFileSync(credentialsFile(dir), "utf8")).toBe(broken);
+    });
+
+    test("a cache cleanup error never hides the result of a sign-out request", async () => {
+        for (const confirmed of [true, false]) {
+            const dir = fixture({ access: "at_privacy_cache", refresh: confirmed ? "rt_privacy_cache" : "rt_privacy_revoke503" });
+            // A directory at the file path makes removal fail even for a privileged test runner.
+            mkdirSync(join(dir, "whatsync", "tools-cache.json"));
+            const result = await cli(["logout", "--json"], dir);
+            expect(result.code).toBe(confirmed ? 0 : 1);
+            const output = result.json();
+            if (!confirmed) expect(output.error.code).toBe("logout_incomplete");
+            const outcome = confirmed ? output : output.error.details;
+            expect(outcome).toMatchObject({ signed_out_locally: true, server_revoked: confirmed });
+            expect(outcome.cache_warning).toContain("tools-cache.json");
+            expect(readFileSync(credentialsFile(dir), "utf8")).not.toContain("rt_privacy_");
+        }
+    });
+
+    test("a refresh that finishes after logout cannot put the session back", async () => {
+        const dir = fixture({ access: "at_privacy_race", refresh: "rt_privacy_race", expiresIn: -1 });
+        let signedOut = false;
+        duringRefresh = async () => {
+            const result = await cli(["logout", "--json"], dir);
+            signedOut = result.code === 0 && result.json().server_revoked === true;
+        };
+        try {
+            const result = await cli(["status", "--json"], dir);
+            expect(signedOut).toBe(true);
+            expect(result.code).toBe(1);
+            expect((await cli(["status", "--json"], dir)).json().error.code).toBe("not_signed_in");
+        } finally {
+            duringRefresh = undefined;
+        }
+    });
+
+    test("logout keeps an unrelated profile and a repeat has nothing to revoke", async () => {
+        const dir = fixture({ access: "at_privacy_local", refresh: "rt_privacy_local" });
+        const file = credentialsFile(dir);
+        const store = JSON.parse(readFileSync(file, "utf8"));
+        const other = "https://other.example.invalid";
+        store.profiles[other] = { clientId: "other", session: { accessToken: "at_other", refreshToken: "rt_other" } };
+        writeFileSync(file, JSON.stringify(store));
+        const before = revoked.length;
+        expect((await cli(["logout", "--json"], dir)).json().server_revoked).toBe(true);
+        expect((await cli(["logout", "--json"], dir)).json()).toMatchObject({ signed_out_locally: false, server_revoked: null });
+        expect(revoked.slice(before)).toEqual(["rt_privacy_local"]);
+        expect(JSON.parse(readFileSync(file, "utf8")).profiles).toEqual({ [BASE]: { clientId: "client_1" }, [other]: store.profiles[other] });
+    });
+
+    test("a 503 from the server is reported as a failure, and this computer still forgets the sign-in", async () => {
+        const dir = fixture({ access: "at_privacy_revoke503", refresh: "rt_privacy_revoke503" });
+        const result = await cli(["logout", "--json"], dir);
+        expect(result.code).toBe(1);
+        expect(result.stderr).toBe("");
+        const { error } = result.json();
+        expect(error).toMatchObject({
+            code: "logout_incomplete",
+            http_status: 503,
+            reason: "temporarily_unavailable",
+            recovery: { action: "revoke_access", url: `${BASE}/dashboard/apps`, requires_person: true },
+            details: { signed_out_locally: true, server_revoked: false, api_key_still_set: false },
+        });
+        expect(error.message).not.toContain("can no longer use");
+        expect(result.stdout).not.toContain("rt_privacy_revoke503");
+        expect(readFileSync(credentialsFile(dir), "utf8")).not.toContain("rt_privacy_revoke503");
+        expect((await cli(["chats"], dir)).json().error.code).toBe("not_signed_in");
+    });
+
+    test("an unreachable server is reported as a failure, and this computer still forgets the sign-in", async () => {
+        const closed = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) });
+        const base = `http://127.0.0.1:${closed.port}`;
+        closed.stop(true);
+        const dir = fixture({ access: "at_privacy_offline", refresh: "rt_privacy_offline", base });
+        const result = await cli(["logout"], dir, { WHATSYNC_URL: base });
+        expect(result.code).toBe(1);
+        expect(result.json().error).toMatchObject({ code: "logout_incomplete", reason: "network_error", details: { server_revoked: false } });
+        expect(result.stdout + result.stderr).not.toContain("rt_privacy_offline");
+        expect(readFileSync(credentialsFile(dir), "utf8")).not.toContain("rt_privacy_offline");
+    });
+
+    test("an API key in the environment is called out instead of claiming access is gone", async () => {
+        const dir = fixture({ access: "at_privacy_ok_2", refresh: "rt_privacy_ok_2" });
+        const result = await cli(["logout"], dir, { WHATSYNC_API_KEY: "wsk_privacy_env_key_000" });
+        expect(result.code).toBe(0);
+        expect(result.json()).toMatchObject({ signed_out_locally: true, server_revoked: true, api_key_still_set: true });
+        expect(result.stderr).toContain("WHATSYNC_API_KEY is still set");
+        expect(result.stderr).not.toContain("can no longer use");
+
+        const nothingSaved = await cli(["logout"], fixture(), { WHATSYNC_API_KEY: "wsk_privacy_env_key_000" });
+        expect(nothingSaved.code).toBe(0);
+        expect(nothingSaved.json()).toMatchObject({ signed_out_locally: false, server_revoked: null, api_key_still_set: true });
+        expect(nothingSaved.stderr).toContain("No saved sign-in");
+        expect(nothingSaved.stderr).toContain("WHATSYNC_API_KEY is still set");
+    });
+});
 
 describe("where credentials may go", () => {
     test("an API key is never sent to a server other than whatsync.app", async () => {
