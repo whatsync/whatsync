@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { JsonSchema, Tool } from "./api";
-import { CliError } from "./errors";
+import { CliError, cmd } from "./errors";
 
 export type ParsedArgs = { positionals: string[]; flags: Map<string, string[]> };
 
@@ -49,7 +49,7 @@ function schemaType(schema: JsonSchema): string {
 function readInput(raw: string) {
     if (raw === "-") return readFileSync(0, "utf8");
     if (raw.startsWith("@") && raw.length > 1) {
-        try { return readFileSync(raw.slice(1), "utf8"); } catch { throw new CliError(`Could not read ${raw.slice(1)}.`); }
+        try { return readFileSync(raw.slice(1), "utf8"); } catch { throw new CliError(`Could not read ${raw.slice(1)}.`, "file_error"); }
     }
     return raw;
 }
@@ -59,11 +59,11 @@ function coerce(name: string, raw: string, schema: JsonSchema): unknown {
     if (type === "boolean") {
         if (["true", "yes", "1"].includes(raw.toLowerCase())) return true;
         if (["false", "no", "0"].includes(raw.toLowerCase())) return false;
-        throw new CliError(`--${kebab(name)} must be true or false.`);
+        throw new CliError(`--${kebab(name)} must be true or false.`, "usage_error");
     }
     if (type === "number" || type === "integer") {
         const value = Number(raw);
-        if (raw.trim() === "" || !Number.isFinite(value)) throw new CliError(`--${kebab(name)} must be a number.`);
+        if (raw.trim() === "" || !Number.isFinite(value)) throw new CliError(`--${kebab(name)} must be a number.`, "usage_error");
         return value;
     }
     if (type === "object") return parseJson(name, raw);
@@ -71,7 +71,7 @@ function coerce(name: string, raw: string, schema: JsonSchema): unknown {
 }
 
 function parseJson(name: string, raw: string) {
-    try { return JSON.parse(raw); } catch { throw new CliError(`--${kebab(name)} must be valid JSON.`); }
+    try { return JSON.parse(raw); } catch { throw new CliError(`--${kebab(name)} must be valid JSON.`, "usage_error"); }
 }
 
 /** Turns flags into a tool input using the tool's own schema, so every tool works without custom code. */
@@ -82,7 +82,7 @@ export function buildToolInput(tool: Tool, flags: Map<string, string[]>, ignore:
     const raw = flags.get("input");
     if (raw) {
         const parsed = parseJson("input", readInput(raw[raw.length - 1]));
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new CliError("--input must be a JSON object.");
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new CliError("--input must be a JSON object.", "usage_error");
         input = { ...parsed };
     }
     for (const [flag, values] of flags) {
@@ -91,11 +91,11 @@ export function buildToolInput(tool: Tool, flags: Map<string, string[]>, ignore:
         const key = byFlag.get(negated ? flag.slice(2) : flag);
         if (!key) {
             const known = Object.keys(properties).map(k => `--${kebab(k)}`).join(", ");
-            throw new CliError(`Unknown option --${flag} for ${tool.name}.${known ? ` Options: ${known}` : " It takes no options."}`);
+            throw new CliError(`Unknown option --${flag} for ${tool.name}.${known ? ` Options: ${known}` : " It takes no options."}`, { code: "usage_error", recovery: { action: "show_help", command: cmd(`help ${kebab(tool.name)}`) } });
         }
         const schema = properties[key];
         if (negated) {
-            if (schemaType(schema) !== "boolean") throw new CliError(`--no-${kebab(key)} only works for yes/no options.`);
+            if (schemaType(schema) !== "boolean") throw new CliError(`--no-${kebab(key)} only works for yes/no options.`, "usage_error");
             input[key] = false;
         } else if (schemaType(schema) === "array") {
             const items = schema.items ?? {};

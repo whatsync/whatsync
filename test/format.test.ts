@@ -27,6 +27,6 @@ test("rows with emoji and Hindi names stay lined up", () => {
 });
 
 test("a send prints one plain line", () => {
-    expect(humanize({ intent_id: "x", status: "accepted", recipient_phone: "919399460214", delivery_status: "delivered" })).toBe("Sent to 919399460214. Delivered.");
+    expect(humanize({ intent_id: "x", status: "accepted", recipient_phone: "15555550123", delivery_status: "delivered" })).toBe("Sent to 15555550123. Delivered.");
     expect(humanize({ intent_id: "x", status: "accepted", recipient_phone: "1555", delivery_status: null })).toBe("Sent to 1555. Waiting for WhatsApp to confirm delivery.");
 });

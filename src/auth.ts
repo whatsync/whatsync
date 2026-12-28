@@ -4,7 +4,8 @@ import { spawn } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { CliError } from "./errors";
+import { CliError, cmd, loginRecovery } from "./errors";
+import { rememberSecret } from "./output";
 
 export const DEFAULT_BASE_URL = "https://whatsync.app";
 // Fixed so one registered client keeps working; the first free one is used.
@@ -19,15 +20,46 @@ type Session = { accessToken: string; refreshToken: string; expiresAt: number; s
 type Profile = { clientId?: string; session?: Session };
 type Store = { profiles: Record<string, Profile> };
 
+const LOOPBACK = ["127.0.0.1", "localhost", "[::1]"];
+
 export function baseUrl() {
     const value = (process.env.WHATSYNC_URL || DEFAULT_BASE_URL).replace(/\/+$/, "");
     let url: URL;
-    try { url = new URL(value); } catch { throw new CliError(`WHATSYNC_URL is not a valid address: ${value}`); }
+    try { url = new URL(value); } catch { throw new CliError("WHATSYNC_URL is not a valid address.", "invalid_config"); }
     // Sign-ins and messages must never travel unencrypted, except to a server on this computer.
-    if (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))) {
-        throw new CliError("WHATSYNC_URL must start with https://");
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && LOOPBACK.includes(url.hostname))) {
+        throw new CliError("WHATSYNC_URL must start with https://", "invalid_config");
+    }
+    // Paths are appended to this address, so a user name, password, ?query or #part would end up
+    // somewhere unexpected in every request.
+    if (url.username || url.password || url.search || url.hash) {
+        throw new CliError("WHATSYNC_URL must be a plain server address, without a user name, password, ? or #.", "invalid_config");
     }
     return value;
+}
+
+/** The address is whatsync.app itself, or a local mock with a non-live test key. */
+function trustedForApiKey(key: string) {
+    const url = new URL(baseUrl());
+    return url.origin === DEFAULT_BASE_URL || (!key.trim().startsWith("wsk_live_") && url.protocol === "http:" && LOOPBACK.includes(url.hostname));
+}
+
+/**
+ * WHATSYNC_API_KEY, but only when it goes to whatsync.app (or a local mock with a non-live test key).
+ * A key is not tied to a server the way a saved sign-in is, so a changed WHATSYNC_URL would
+ * otherwise hand the key to whoever runs that server.
+ */
+export function apiKey(): string | undefined {
+    const key = process.env.WHATSYNC_API_KEY;
+    if (!key) return undefined;
+    rememberSecret(key);
+    if (!trustedForApiKey(key)) {
+        throw new CliError(`WHATSYNC_API_KEY is only sent to ${new URL(DEFAULT_BASE_URL).host}, but WHATSYNC_URL points at ${new URL(baseUrl()).host}.`, {
+            code: "invalid_config",
+            recovery: { action: "fix_config", note: `Unset WHATSYNC_URL to use ${new URL(DEFAULT_BASE_URL).host}, or unset WHATSYNC_API_KEY and run ${cmd("login")} to sign in to that server.` },
+        });
+    }
+    return key;
 }
 
 export function configDir() {
@@ -41,10 +73,12 @@ const storePath = () => join(configDir(), "credentials.json");
 function readStore(): Store {
     try {
         const store = JSON.parse(readFileSync(storePath(), "utf8")) as Store;
-        return store && typeof store.profiles === "object" ? store : { profiles: {} };
-    } catch {
-        return { profiles: {} };
+        if (store?.profiles && typeof store.profiles === "object" && !Array.isArray(store.profiles)) return store;
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return { profiles: {} };
     }
+    // An unreadable file can still contain sign-ins for this or other servers.
+    throw new CliError("Could not read the saved sign-ins. Check credentials.json and its permissions.", "file_error");
 }
 
 function writeStore(store: Store) {
@@ -65,11 +99,47 @@ function saveProfile(change: (profile: Profile) => Profile) {
 }
 
 export function hasSession() {
-    return Boolean(process.env.WHATSYNC_API_KEY || readProfile().session);
+    return Boolean(apiKey() || readProfile().session);
+}
+
+/** Turns a failed connection into a plain, retryable error instead of a crash. */
+export function networkError(error: unknown, maybeSent = false) {
+    return new CliError(`Could not reach ${new URL(baseUrl()).host}: ${error instanceof Error ? error.message : String(error)}`, {
+        code: "network_error",
+        retryable: true,
+        maybeSent,
+        recovery: { action: "retry", note: "Check the internet connection and try again." },
+    });
+}
+
+/**
+ * Every request to WhatSync goes through here. Redirects are never followed: a followed
+ * redirect would resend the sign-in, refresh token or API key to whatever address it names.
+ */
+export async function send(path: string, init: RequestInit, maybeSent = false): Promise<Response> {
+    let response: Response;
+    try {
+        response = await fetch(`${baseUrl()}${path}`, { ...init, redirect: "manual" });
+    } catch (error) {
+        throw networkError(error, maybeSent);
+    }
+    if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+        let target = "another address";
+        try { target = new URL(response.headers.get("location") || "", `${baseUrl()}${path}`).host || target; } catch { /* Unreadable address. */ }
+        throw new CliError(`${new URL(baseUrl()).host} redirected the request to ${target}. The CLI does not follow redirects, so your sign-in is never sent anywhere else.`, {
+            code: "bad_response",
+            httpStatus: response.status || undefined,
+            reason: "redirect",
+            maybeSent,
+            recovery: { action: "fix_config", note: "Check WHATSYNC_URL. Unset it to use whatsync.app." },
+        });
+    }
+    return response;
 }
 
 async function postForm(path: string, body: Record<string, string>) {
-    const response = await fetch(`${baseUrl()}${path}`, {
+    for (const name of ["token", "refresh_token", "code", "code_verifier", "device_code"]) rememberSecret(body[name]);
+    const response = await send(path, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": userAgent() },
         body: new URLSearchParams(body),
@@ -83,7 +153,9 @@ export function userAgent() {
 }
 
 function toSession(data: Record<string, unknown>): Session {
-    if (typeof data.access_token !== "string" || typeof data.refresh_token !== "string") throw new CliError("Sign-in failed: the server returned no token.");
+    if (typeof data.access_token !== "string" || typeof data.refresh_token !== "string") throw new CliError("Sign-in failed: the server returned no token.", { code: "login_failed", recovery: loginRecovery() });
+    rememberSecret(data.access_token);
+    rememberSecret(data.refresh_token);
     return {
         accessToken: data.access_token,
         refreshToken: data.refresh_token,
@@ -94,17 +166,28 @@ function toSession(data: Record<string, unknown>): Session {
 
 /** Returns a usable bearer credential, refreshing the saved login when it is about to expire. */
 export async function credential(forceRefresh = false): Promise<string> {
-    if (process.env.WHATSYNC_API_KEY) return process.env.WHATSYNC_API_KEY;
+    const key = apiKey();
+    if (key) return key;
     const profile = readProfile();
-    if (!profile.session || !profile.clientId) throw new CliError("You are not signed in. Run: whatsync login");
+    rememberSecret(profile.session?.accessToken);
+    rememberSecret(profile.session?.refreshToken);
+    if (!profile.session || !profile.clientId) throw new CliError(`You are not signed in to ${new URL(baseUrl()).host}.`, { code: "not_signed_in", recovery: loginRecovery() });
     if (!forceRefresh && profile.session.expiresAt - Date.now() > 60_000) return profile.session.accessToken;
     const refreshed = await postForm("/oauth/token", { grant_type: "refresh_token", refresh_token: profile.session.refreshToken, client_id: profile.clientId });
     if (!refreshed.ok) {
         // Refresh tokens are single use. Another whatsync process may have just rotated it.
         const latest = readProfile().session;
         if (latest && latest.refreshToken !== profile.session.refreshToken && latest.expiresAt - Date.now() > 60_000) return latest.accessToken;
-        if (refreshed.status === 400) throw new CliError("Your sign-in has expired. Run: whatsync login");
-        throw new CliError(`Could not refresh your sign-in (HTTP ${refreshed.status}). Try again in a moment.`);
+        // 400 invalid_grant: the refresh token is used up or revoked. 401: the client is gone.
+        if (refreshed.status === 400 || refreshed.status === 401) {
+            throw new CliError("Your sign-in has expired.", { code: "session_expired", httpStatus: refreshed.status, reason: typeof refreshed.data.error === "string" ? refreshed.data.error : undefined, recovery: loginRecovery() });
+        }
+        throw new CliError(`Could not refresh your sign-in (HTTP ${refreshed.status}). Try again in a moment.`, {
+            code: "refresh_failed",
+            retryable: true,
+            httpStatus: refreshed.status,
+            recovery: { action: "retry", note: `If it keeps failing, sign in again: ${loginRecovery().command}` },
+        });
     }
     const session = toSession(refreshed.data);
     saveProfile(p => ({ ...p, session }));
@@ -114,7 +197,7 @@ export async function credential(forceRefresh = false): Promise<string> {
 async function ensureClient(): Promise<string> {
     const existing = readProfile().clientId;
     if (existing) return existing;
-    const response = await fetch(`${baseUrl()}/oauth/register`, {
+    const response = await send("/oauth/register", {
         method: "POST",
         headers: { "Content-Type": "application/json", "User-Agent": userAgent() },
         body: JSON.stringify({
@@ -124,7 +207,7 @@ async function ensureClient(): Promise<string> {
         }),
     });
     const data = await response.json().catch(() => ({})) as { client_id?: string; error_description?: string };
-    if (!response.ok || !data.client_id) throw new CliError(`Could not start sign-in: ${data.error_description || `HTTP ${response.status}`}`);
+    if (!response.ok || !data.client_id) throw new CliError(`Could not start sign-in: ${data.error_description || `HTTP ${response.status}`}`, { code: "login_failed", httpStatus: response.status, retryable: response.status >= 500 });
     saveProfile(p => ({ ...p, clientId: data.client_id }));
     return data.client_id;
 }
@@ -164,10 +247,11 @@ async function loginWithCode(clientId: string, log: (line: string) => void): Pro
     const started = await postForm("/oauth/device_authorization", { client_id: clientId, scope: SCOPES.join(" "), resource: `${baseUrl()}/api/mcp` });
     if (!started.ok) {
         if (started.data.error === "invalid_client") saveProfile(p => ({ ...p, clientId: undefined }));
-        if (started.status === 404) throw new CliError(`${new URL(baseUrl()).host} does not support sign-in with a code yet. Run whatsync login on a computer with a browser.`);
-        throw new CliError(`Could not start sign-in: ${started.data.error_description || started.data.error || `HTTP ${started.status}`}`);
+        if (started.status === 404) throw new CliError(`${new URL(baseUrl()).host} does not support sign-in with a code yet. Sign in on a computer with a browser.`, { code: "login_failed", httpStatus: 404, recovery: { action: "login", command: cmd("login --browser"), requires_person: true } });
+        throw new CliError(`Could not start sign-in: ${started.data.error_description || started.data.error || `HTTP ${started.status}`}`, { code: "login_failed", httpStatus: started.status, retryable: started.status >= 500 });
     }
     const device = started.data as { device_code: string; user_code: string; verification_uri: string; verification_uri_complete?: string; expires_in?: number; interval?: number };
+    rememberSecret(device.device_code);
     log(`On your phone or any computer, open:\n\n  ${device.verification_uri}\n\nand enter this code:\n\n  ${device.user_code}\n`);
     if (device.verification_uri_complete) log(`Or open ${device.verification_uri_complete} to fill it in for you.\n`);
     log(`Waiting for you to allow access. The code expires in ${Math.round((device.expires_in || 600) / 60)} minutes.`);
@@ -185,11 +269,11 @@ async function loginWithCode(clientId: string, log: (line: string) => void): Pro
         const error = String(answer.data.error || "");
         if (error === "authorization_pending") continue;
         if (error === "slow_down" || answer.status === 429) { wait += 5000; continue; }
-        if (error === "access_denied") throw new CliError("Sign-in was cancelled on whatsync.app.");
+        if (error === "access_denied") throw new CliError("Sign-in was cancelled on whatsync.app.", { code: "login_cancelled", recovery: loginRecovery() });
         if (error === "expired_token") break;
-        throw new CliError(`Sign-in failed: ${answer.data.error_description || error || `HTTP ${answer.status}`}`);
+        throw new CliError(`Sign-in failed: ${answer.data.error_description || error || `HTTP ${answer.status}`}`, { code: "login_failed", httpStatus: answer.status, recovery: loginRecovery() });
     }
-    throw new CliError("The code expired before it was approved. Run whatsync login --no-browser again.");
+    throw new CliError("The code expired before it was approved.", { code: "login_timeout", recovery: { action: "login", command: cmd("login --no-browser"), requires_person: true } });
 }
 
 /** Browser sign-in using the same OAuth flow as the Claude and ChatGPT connectors. */
@@ -211,6 +295,7 @@ export async function login(options: { noBrowser?: boolean; log: (line: string) 
     }
     const redirectUri = `http://127.0.0.1:${port}/callback`;
     const verifier = randomBytes(48).toString("base64url");
+    rememberSecret(verifier);
     const state = randomBytes(16).toString("base64url");
     const authorizeUrl = new URL(`${baseUrl()}/oauth/authorize`);
     authorizeUrl.search = new URLSearchParams({
@@ -227,9 +312,10 @@ export async function login(options: { noBrowser?: boolean; log: (line: string) 
     const readCode = (address: string) => {
         const url = new URL(address, redirectUri);
         const error = url.searchParams.get("error");
-        if (error) throw new CliError(error === "access_denied" ? "Sign-in was cancelled." : `Sign-in failed: ${url.searchParams.get("error_description") || error}`);
+        if (error) throw new CliError(error === "access_denied" ? "Sign-in was cancelled." : `Sign-in failed: ${url.searchParams.get("error_description") || error}`, { code: error === "access_denied" ? "login_cancelled" : "login_failed", recovery: loginRecovery() });
         const code = url.searchParams.get("code");
-        if (!code) throw new CliError("Sign-in failed: no authorization code was returned.");
+        rememberSecret(code);
+        if (!code) throw new CliError("Sign-in failed: no authorization code was returned.", { code: "login_failed", recovery: loginRecovery() });
         return code;
     };
 
@@ -255,14 +341,14 @@ export async function login(options: { noBrowser?: boolean; log: (line: string) 
 
     options.log(`Opening ${new URL(baseUrl()).host} to sign in. If it does not open, visit:\n\n  ${authorizeUrl}\n`);
     openBrowser(authorizeUrl.toString());
-    options.log("Waiting for you to allow access in the browser... (on a server or over SSH, use whatsync login --no-browser)");
-    const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new CliError("Sign-in timed out after 10 minutes. Run whatsync login again.")), 10 * 60_000).unref());
+    options.log(`Waiting for you to allow access in the browser... (on a server or over SSH, use ${cmd("login --no-browser")})`);
+    const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new CliError("Sign-in timed out after 10 minutes.", { code: "login_timeout", recovery: loginRecovery() })), 10 * 60_000).unref());
     try {
         const code = await Promise.race([fromBrowser, timeout]);
         const exchanged = await postForm("/oauth/token", { grant_type: "authorization_code", code, client_id: clientId, redirect_uri: redirectUri, code_verifier: verifier });
         if (!exchanged.ok) {
             if (exchanged.data.error === "invalid_client" || /client/i.test(String(exchanged.data.error_description))) saveProfile(p => ({ ...p, clientId: undefined }));
-            throw new CliError(`Sign-in failed: ${exchanged.data.error_description || exchanged.data.error || `HTTP ${exchanged.status}`}`);
+            throw new CliError(`Sign-in failed: ${exchanged.data.error_description || exchanged.data.error || `HTTP ${exchanged.status}`}`, { code: "login_failed", httpStatus: exchanged.status, recovery: loginRecovery() });
         }
         const session = toSession(exchanged.data);
         saveProfile(p => ({ ...p, session }));

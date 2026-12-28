@@ -1,14 +1,16 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { baseUrl, hasSession, login, logout } from "./auth";
 import { callTool, clearToolCache, findTool, listTools, type Tool, type ToolResult } from "./api";
 import { buildToolInput, kebab, newIdempotencyKey, normalize, parseArgs, toolUsage, type ParsedArgs } from "./args";
-import { CliError } from "./errors";
-import { bold, clean, dim, printResult, resultData, when } from "./format";
+import { CliError, cmd, likelyHeadless, loginRecovery } from "./errors";
+import { bold, dim, printResult, resultData, when } from "./format";
+import { reportError, unexpected } from "./output";
 
 const VERSION = "0.2.0";
 process.env.WHATSYNC_CLI_VERSION = VERSION;
 
 const GLOBAL_FLAGS = new Set(["json", "help", "version", "nobrowser", "browser", "yes"]);
+const LEADING_FLAGS = new Set(["json", "j", "yes", "y", "nobrowser", "browser"]);
 const log = (line = "") => process.stderr.write(`${line}\n`);
 
 const HELP = `WhatSync CLI ${VERSION}
@@ -47,7 +49,7 @@ const SHORTCUTS: Record<string, { tool: string; usage: string; positional?: (arg
     search: {
         tool: "search_messages", usage: "whatsync search <words> [--conversation-id <id>] [--limit 20]",
         positional: a => {
-            if (!a.length) throw new CliError("What should I search for? Example: whatsync search invoice");
+            if (!a.length) throw new CliError(`What should I search for? Example: ${cmd("search invoice")}`, "usage_error");
             return { query: a.join(" ") };
         },
     },
@@ -59,7 +61,7 @@ const SHORTCUTS: Record<string, { tool: string; usage: string; positional?: (arg
         tool: "send_message", usage: "whatsync send <number or chat id> <message>   (use - as the message to read it from stdin)",
         positional: a => {
             const [to, ...words] = a;
-            if (!to) throw new CliError("Who should I send to? Example: whatsync send 919876543210 \"Hi, your order is ready\"");
+            if (!to) throw new CliError(`Who should I send to? Example: ${cmd("send 919876543210 \"Hi, your order is ready\"")}`, "usage_error");
             const text = words.length === 1 && words[0] === "-" ? undefined : words.join(" ");
             const input: Record<string, unknown> = /@/.test(to) ? { conversationId: to } : { phoneNumber: to.replace(/[\s()+-]/g, "") };
             if (words.length) input.text = text ?? readStdin();
@@ -67,13 +69,6 @@ const SHORTCUTS: Record<string, { tool: string; usage: string; positional?: (arg
         },
     },
 };
-
-/** No browser can open here: an SSH session, a container, or Linux with no screen. */
-function likelyHeadless() {
-    if (process.env.SSH_CONNECTION || process.env.SSH_TTY || process.env.CI) return true;
-    if (existsSync("/.dockerenv") || existsSync("/run/.containerenv")) return true;
-    return process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
-}
 
 function readStdin() {
     return readFileSync(0, "utf8").replace(/\n$/, "");
@@ -97,14 +92,15 @@ async function resolveConversation(query: string): Promise<Record<string, unknow
     throw new CliError(`More than one chat matches "${query}". Pick one by its id:\n${rows.map(r => `  ${r.contact_name || r.conversation_id}  ${dim(when(r.last_message_at))}  ${r.conversation_id}`).join("\n")}`);
 }
 
+/** A tool that ran but said no. The tool's own answer stays available under details.result. */
 function failTool(result: ToolResult): never {
     const data = resultData(result);
+    const body = (typeof data === "object" && data ? data : {}) as { error?: { message?: string; code?: string } | string; message?: string; code?: string };
+    const error = typeof body.error === "object" ? body.error : undefined;
     const message = typeof data === "string" ? data
-        : String((data as { error?: { message?: string } | string; message?: string }).message
-            ?? ((data as { error?: { message?: string } }).error as { message?: string } | undefined)?.message
-            ?? (data as { error?: string }).error
-            ?? JSON.stringify(data, null, 2));
-    throw new CliError(message);
+        : String(body.message ?? error?.message ?? (typeof body.error === "string" ? body.error : undefined) ?? JSON.stringify(data, null, 2));
+    const reason = error?.code ?? (typeof body.code === "string" ? body.code : typeof body.error === "string" ? body.error : undefined);
+    throw new CliError(message, { code: "tool_error", reason, details: { result: data } });
 }
 
 async function runTool(tool: Tool, args: ParsedArgs, base: Record<string, unknown> = {}) {
@@ -120,25 +116,22 @@ async function runTool(tool: Tool, args: ParsedArgs, base: Record<string, unknow
     try {
         result = await callTool(tool.name, input);
     } catch (error) {
-        // A dropped connection can hide a send that went through, so never retry blindly.
-        if (error instanceof CliError && input.idempotencyKey && !tool.annotations.readOnlyHint) {
-            throw new CliError(`${error.message}\nIt may still have gone through. To retry without sending twice, run the same command with --idempotency-key ${input.idempotencyKey}`);
+        // A dropped connection or server error can hide a send that went through, so never retry blindly.
+        if (error instanceof CliError && error.info.maybeSent && input.idempotencyKey && !tool.annotations.readOnlyHint) {
+            throw new CliError(`${error.message}\nIt may still have gone through. To retry without sending twice, run the same command with --idempotency-key ${input.idempotencyKey}`, {
+                ...error.info,
+                recovery: { action: "retry_with_idempotency_key", note: `Run the same command again with --idempotency-key ${input.idempotencyKey}. WhatSync will not do it twice.` },
+                details: { ...error.info.details, idempotency_key: input.idempotencyKey },
+            });
         }
         throw error;
     }
-    if (result.isError) {
-        if (json) printResult(result, true);
-        failTool(result);
-    }
+    if (result.isError) failTool(result);
     printResult(result, json);
 }
 
 async function status(json: boolean) {
-    if (!hasSession()) {
-        log(`Not signed in to ${new URL(baseUrl()).host}. Run: whatsync login`);
-        process.exitCode = 1;
-        return;
-    }
+    if (!hasSession()) throw new CliError(`Not signed in to ${new URL(baseUrl()).host}.`, { code: "not_signed_in", recovery: loginRecovery() });
     const result = await callTool("get_account_context", {});
     if (result.isError || json || !process.stdout.isTTY) return result.isError ? failTool(result) : printResult(result, true);
     const data = resultData(result) as { account_email?: string; connection?: { type?: string; status?: string; phone_number?: string; display_name?: string }; history?: { message_count?: number; first_message_at?: string } };
@@ -162,14 +155,17 @@ async function printTools(filter: string | undefined, json: boolean) {
 }
 
 async function main(argv: string[]) {
-    const command = argv[0] && !argv[0].startsWith("-") ? argv[0] : undefined;
-    const rest = command ? argv.slice(1) : argv;
+    // Yes/no options may come before the command too: "whatsync --json status".
+    let at = 0;
+    const leading = (arg: string) => /^-[a-z]$/i.test(arg) ? LEADING_FLAGS.has(arg[1].toLowerCase()) : arg.startsWith("--") && LEADING_FLAGS.has(normalize(arg.slice(2))) && arg.length > 3;
+    while (at < argv.length && leading(argv[at])) at++;
+    const command = argv[at] && !argv[at].startsWith("-") ? argv[at] : undefined;
+    const rest = command ? [...argv.slice(0, at), ...argv.slice(at + 1)] : argv;
     const pre = parseArgs(rest, GLOBAL_FLAGS);
     const json = pre.flags.has("json");
 
     if (pre.flags.has("version") && !command) return console.log(VERSION);
     if (!command || command === "help" && !pre.positionals.length) return process.stdout.write(HELP);
-
     switch (command) {
         case "login": {
             if (pre.flags.has("help")) return console.log("whatsync login [--no-browser | --browser]\n\nSigns in through your browser. On a server, in a container or over SSH it shows a code\ninstead, which you approve at whatsync.app/device from any phone or computer.\n--no-browser forces the code; --browser forces the browser.");
@@ -194,18 +190,22 @@ async function main(argv: string[]) {
         const name = pre.positionals[0];
         const shortcut = SHORTCUTS[name];
         const tool = await findTool(shortcut?.tool ?? name.replace(/-/g, "_"));
-        if (!tool) throw new CliError(`No command called "${name}". Run: whatsync tools`);
+        if (!tool) throw new CliError(`No command called "${name}".`, { code: "unknown_command", recovery: { action: "list_tools", command: cmd("tools") } });
         if (shortcut) console.log(`${shortcut.usage}\n\nShortcut for "${kebab(tool.name)}". Its options also work here:\n`);
         return console.log(toolUsage(tool));
     }
 
     const shortcut = SHORTCUTS[command];
     const toolName = shortcut?.tool ?? command.replace(/-/g, "_");
-    if (!/^[a-z][a-z0-9_]*$/.test(toolName)) throw new CliError(`Unknown command "${command}". Run: whatsync help`);
+    if (!/^[a-z][a-z0-9_]*$/.test(toolName)) throw new CliError(`Unknown command "${command}".`, { code: "unknown_command", recovery: { action: "show_help", command: cmd("help") } });
     const tool = await findTool(toolName);
     if (!tool) {
         const close = (await listTools()).map(t => t.name).filter(n => n.includes(toolName) || toolName.split("_").some(part => part.length > 3 && n.includes(part))).slice(0, 5);
-        throw new CliError(`Unknown command "${command}".${close.length ? ` Did you mean: ${close.map(kebab).join(", ")}?` : ""} Run: whatsync tools`);
+        throw new CliError(`Unknown command "${command}".${close.length ? ` Did you mean: ${close.map(kebab).join(", ")}?` : ""}`, {
+            code: "unknown_command",
+            recovery: { action: "list_tools", command: cmd("tools") },
+            ...(close.length ? { details: { suggestions: close.map(kebab) } } : {}),
+        });
     }
     // Parse again now that the tool's yes/no options are known, so they never swallow a word.
     const booleans = new Set([...GLOBAL_FLAGS, ...Object.entries(tool.inputSchema.properties ?? {}).filter(([, s]) => s.type === "boolean").map(([k]) => normalize(k))]);
@@ -214,17 +214,12 @@ async function main(argv: string[]) {
         if (shortcut) console.log(`${shortcut.usage}\n`);
         return console.log(toolUsage(tool));
     }
-    if (!shortcut && args.positionals.length) throw new CliError(`${command} takes options, not words. Run: whatsync help ${command}`);
+    if (!shortcut && args.positionals.length) throw new CliError(`${command} takes options, not words.`, { code: "usage_error", recovery: { action: "show_help", command: cmd(`help ${command}`) } });
     const base = shortcut?.positional ? await shortcut.positional(args.positionals, tool) : {};
     return runTool(tool, args, base);
 }
 
-main(process.argv.slice(2)).catch((error: unknown) => {
-    if (error instanceof CliError) {
-        log(clean(error.message));
-        process.exitCode = error.exitCode;
-        return;
-    }
-    log(`Unexpected error: ${error instanceof Error ? error.stack || error.message : String(error)}`);
-    process.exitCode = 1;
-});
+const argv = process.argv.slice(2);
+// Every failure, including ones before the options are understood, ends here and is printed once:
+// JSON on stdout under --json or when piped, a readable line on stderr otherwise.
+main(argv).catch((error: unknown) => reportError(error instanceof CliError ? error : unexpected(error), argv));

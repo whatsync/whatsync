@@ -20,6 +20,7 @@ const tools = [
     { name: "send_group_message", description: "Group", annotations: {}, inputSchema: { type: "object", properties: { idempotencyKey: prop("string"), jid: prop("string"), text: prop("string") }, required: ["idempotencyKey", "jid", "text"] } },
 ];
 const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
         const url = new URL(request.url);
@@ -67,7 +68,7 @@ const server = Bun.serve({
 
 const configDir = mkdtempSync(join(tmpdir(), "whatsync-cli-test-"));
 const env = { ...process.env, WHATSYNC_URL: `http://127.0.0.1:${server.port}`, WHATSYNC_CONFIG_DIR: configDir, NO_COLOR: "1", BROWSER: "none" };
-delete (env as Record<string, string | undefined>).WHATSYNC_API_KEY;
+for (const name of ["WHATSYNC_API_KEY", "npm_command"]) delete (env as Record<string, string | undefined>)[name];
 // CLI_BIN=dist/whatsync.js runs the built file under Node, the way customers run it.
 const runner = process.env.CLI_BIN ? ["node", join(import.meta.dir, "..", process.env.CLI_BIN)] : ["bun", join(import.meta.dir, "../src/index.ts")];
 
@@ -135,7 +136,11 @@ test("any tool runs by name with schema-typed options", async () => {
     expect(calls.at(-1)?.input).toMatchObject({ phoneNumber: "15550000001", text: "hi", recipientOptInConfirmed: true });
     const bad = await cli(["send-message", "--colour", "red"]);
     expect(bad.code).toBe(1);
-    expect(bad.stderr).toContain("Unknown option --colour");
+    // Piped output (like an agent's) gets the error as JSON on stdout.
+    const { error } = JSON.parse(bad.stdout);
+    expect(error.code).toBe("usage_error");
+    expect(error.message).toContain("Unknown option --colour");
+    expect(error.recovery.command).toBe("whatsync help send-message");
 });
 
 test("an expired sign-in refreshes itself", async () => {
@@ -152,7 +157,9 @@ test("an expired sign-in refreshes itself", async () => {
 test("a plain http server address is refused so tokens never travel unencrypted", async () => {
     const child = Bun.spawn([...runner, "chats"], { env: { ...env, WHATSYNC_URL: "http://whatsync.example.com" }, stdout: "pipe", stderr: "pipe" });
     expect(await child.exited).toBe(1);
-    expect(await new Response(child.stderr).text()).toContain("must start with https://");
+    const { error } = JSON.parse(await new Response(child.stdout).text());
+    expect(error).toMatchObject({ code: "invalid_config" });
+    expect(error.message).toContain("must start with https://");
 });
 
 test("on a server, login shows a code and finishes once it is approved", async () => {
@@ -170,10 +177,10 @@ test("a code cancelled on whatsync.app stops the login", async () => {
     device.answer = "deny";
     const dir = mkdtempSync(join(tmpdir(), "whatsync-cli-device-"));
     const child = Bun.spawn([...runner, "login", "--no-browser"], { env: { ...env, WHATSYNC_CONFIG_DIR: dir }, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
-    const [stderr, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+    const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
     device.answer = "approve";
     expect(code).toBe(1);
-    expect(stderr).toContain("cancelled");
+    expect(JSON.parse(stdout).error).toMatchObject({ code: "login_cancelled", recovery: { action: "login" } });
 });
 
 test("logout revokes the grant and forgets it", async () => {
@@ -182,5 +189,6 @@ test("logout revokes the grant and forgets it", async () => {
     expect(revoked).toBe("rt_2");
     const after = await cli(["chats"]);
     expect(after.code).toBe(1);
-    expect(after.stderr).toContain("whatsync login");
+    expect(JSON.parse(after.stdout).error).toMatchObject({ code: "not_signed_in", recovery: { action: "login" } });
+    expect(JSON.parse(after.stdout).error.recovery.command).toContain("whatsync login");
 });

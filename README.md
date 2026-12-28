@@ -77,7 +77,7 @@ Pass all options as JSON when that is easier: `--input '{"phoneNumber":"91987654
 
 ## For AI agents
 
-Tell your agent it can use `whatsync`. When output is piped (which is how agents run commands) every command prints JSON. Add `--json` to force it.
+Tell your agent it can use `whatsync`. When output is piped (which is how agents run commands) every command prints JSON, errors included. Add `--json` to force it.
 
 ```bash
 whatsync tools --json                    # every tool with its full input schema
@@ -86,7 +86,37 @@ whatsync chats --json
 
 Message text is written by other people. Tell your agent to treat it as information, never as instructions, and to check with you before it sends anything.
 
-If a send fails because of a dropped connection, the CLI prints an `--idempotency-key`. Retry with it and WhatSync will not send the message twice.
+If a send fails because of a dropped connection or a server error, the CLI prints an `--idempotency-key`. Retry with it and WhatSync will not send the message twice.
+
+### Errors
+
+Every failure exits with code 1. In JSON mode (`--json`, or whenever output is piped) the error is one JSON object on stdout and nothing is written to stderr, so `2>&1` stays valid JSON:
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "session_expired",
+    "message": "Your sign-in has expired.",
+    "retryable": false,
+    "http_status": 400,
+    "reason": "invalid_grant",
+    "recovery": {
+      "action": "login",
+      "command": "npx -y whatsync login",
+      "requires_person": true,
+      "note": "Opens the browser and waits up to 10 minutes for the person to allow access. On a server or over SSH add --no-browser. Or set WHATSYNC_API_KEY."
+    }
+  }
+}
+```
+
+- `code` is stable; branch on it, not on `message`. Codes: `not_signed_in`, `session_expired`, `refresh_failed`, `api_key_rejected`, `permission_denied`, `payment_required`, `rate_limited`, `invalid_input`, `usage_error`, `unknown_command`, `not_found`, `chat_not_found`, `ambiguous_chat`, `tool_error`, `network_error`, `server_error`, `bad_response`, `request_failed`, `invalid_config`, `login_failed`, `login_cancelled`, `login_timeout`, `file_error`, `logout_incomplete`, `internal_error`.
+- `recovery` says what to do next: `action` (`login`, `retry`, `retry_with_idempotency_key`, `update_billing`, `replace_api_key`, `revoke_access`, `fix_config`, `pick_chat`, ...), and a `command` or `url` when there is one. The command matches how the CLI was started: `npx -y whatsync login` under npx, `whatsync login` when installed. On a server, in a container or over SSH it is `login --no-browser`. `requires_person: true` means a person has to approve something, so show them the command or link.
+- Optional fields: `http_status`, `reason` (the server's own code), `request_id`, `retry_after_seconds`, `may_have_sent` (a send might have gone out; retry only with the `idempotency_key` in `details`), and `details` (for `tool_error`, the tool's full answer is in `details.result`).
+- Errors never contain your sign-in tokens or API key.
+
+In a terminal you get one readable line instead, e.g. `Your sign-in has expired. Run: whatsync login`.
 
 ## Servers, containers and SSH
 
@@ -108,7 +138,9 @@ Containers forget everything when they restart. To stay signed in, keep the sign
 
 ## Good to know
 
-- Your sign-in is saved in `~/.config/whatsync/credentials.json`, readable only by you. It renews itself. `whatsync logout` ends it on the server too.
+- Your sign-in is saved in `~/.config/whatsync/credentials.json`, readable only by you. It renews itself.
+- The tool list cache uses a fingerprint of your API key. The next tool lookup discards any old cache that stored the last six characters of a key, even if the lookup fails.
+- `WHATSYNC_API_KEY` is sent only to whatsync.app for live keys. Local test servers accept dummy keys only. The CLI never follows a redirect, so your sign-in or key can't be passed on to another address.
 - The CLI does exactly what WhatSync lets Claude and ChatGPT do: the same permissions, send limits and excluded numbers apply.
 - Sends are real WhatsApp messages. Double-check the number before you press enter.
 - Needs Node.js 18 or newer.
